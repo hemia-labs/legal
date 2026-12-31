@@ -6,8 +6,15 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource, EntityManager } from 'typeorm';
-import type { LegalRequest } from '../../../../common/types/legal-request';
-import { grantsFor } from '../../authorization/legal-authorization';
+import type {
+  LegalActor,
+  LegalRequest,
+} from '../../../../common/types/legal-request';
+import type { PlatformOperatorBinding } from '../../../../config/authorization.config';
+import {
+  grantsFor,
+  isScopedPlatformOperator,
+} from '../../authorization/legal-authorization';
 import {
   serviceUrl,
   resolveVerificationService,
@@ -97,21 +104,78 @@ export class IntegrationRegistryService {
           g.resource_scope.ids.includes(row.application_id)),
     );
   }
+  private get bindings() {
+    return this.config.get<PlatformOperatorBinding[]>(
+      'authorization.platformOperatorBindings',
+    );
+  }
+
+  // This filter only narrows an existing grant. The dedicated Console catalog has separate authorization.
+  platformOperatorFor(actor: LegalActor, applicationId: string) {
+    const bindings = this.bindings;
+    return (
+      bindings === undefined ||
+      isScopedPlatformOperator(actor, applicationId, bindings)
+    );
+  }
+
+  private async consumerAllowed(
+    req: Pick<LegalRequest, 'actor'>,
+    row: ExternalSource,
+    manager: DataSource | EntityManager = this.db,
+    lock = false,
+  ) {
+    if (this.bindings === undefined) return true;
+    if (!this.platformOperatorFor(req.actor, row.application_id)) return false;
+    const organizations = await manager.query<
+      Array<{ organization_id: string }>
+    >(
+      `SELECT organization_id FROM external_identity_source_organizations WHERE source_id=$1${lock ? ' FOR SHARE' : ''}`,
+      [row.id],
+    );
+    return organizations.every(
+      (org) =>
+        org.organization_id.toLowerCase() ===
+        req.actor.authorization?.organizationId?.toLowerCase(),
+    );
+  }
+
+  async canManageSource(
+    actor: LegalActor,
+    sourceId: string,
+    applicationId: string,
+    manager: DataSource | EntityManager = this.db,
+    lock = false,
+  ): Promise<boolean> {
+    if (this.bindings === undefined) return true;
+    const [source]: ExternalSource[] = await manager.query(
+      `SELECT id,application_id FROM external_identity_sources WHERE id=$1 AND application_id=$2${lock ? ' FOR SHARE' : ''}`,
+      [sourceId, applicationId],
+    );
+    return !!source && this.consumerAllowed({ actor }, source, manager, lock);
+  }
+
   async list(req: LegalRequest) {
     if (!grantsFor(req.actor?.authorization, 'legal.integrations.view').length)
       throw new ForbiddenException();
     const rows: ExternalSource[] = await this.db.query(
       `SELECT s.*,sy.enabled AS system_enabled,sy.configuration->'legalAcceptances'->>'identityIssuer' AS identity_issuer,sy.configuration->'legalAcceptances'->>'productCode' AS product_code,(SELECT service->>'url' FROM jsonb_array_elements(sy.services) service WHERE service->>'code'=sy.configuration->'legalAcceptances'->>'contextService' AND service->>'enabled'='true') AS context_url FROM external_identity_sources s JOIN systems sy ON sy.id=s.system_id ORDER BY s.name,s.id`,
     );
-    return Promise.all(
+    const visible = await Promise.all(
       rows
         .filter((row) => this.allowed(req, 'legal.integrations.view', row))
-        .map((row) => this.project(row)),
+        .map(async (row) =>
+          (await this.consumerAllowed(req, row))
+            ? this.project(row, this.db, req)
+            : null,
+        ),
     );
+    return visible.filter((row) => row !== null);
   }
   private async project(
     row: ExternalSource,
     manager: DataSource | EntityManager = this.db,
+    req?: LegalRequest,
   ) {
     const clients: Record<string, unknown>[] = await manager.query(
       'SELECT oauth_issuer AS "oauthIssuer",client_id AS "clientId",roles,enabled FROM external_identity_source_clients WHERE source_id=$1 ORDER BY oauth_issuer,client_id',
@@ -121,6 +185,17 @@ export class IntegrationRegistryService {
       'SELECT organization_id AS "organizationId",enabled FROM external_identity_source_organizations WHERE source_id=$1 ORDER BY organization_id',
       [row.id],
     );
+    if (
+      req &&
+      this.bindings !== undefined &&
+      (!this.platformOperatorFor(req.actor, row.application_id) ||
+        organizations.some(
+          (org) =>
+            String(org.organizationId).toLowerCase() !==
+            req.actor.authorization?.organizationId?.toLowerCase(),
+        ))
+    )
+      throw new ForbiddenException('Integration outside consumer scope');
     const documents: { document_id: string }[] = await manager.query(
       'SELECT document_id FROM external_identity_source_documents WHERE source_id=$1 ORDER BY position',
       [row.id],
@@ -233,6 +308,8 @@ export class IntegrationRegistryService {
         : [];
       if (id && !old)
         throw new ForbiddenException('Integration outside operator scope');
+      if (!catalog && old && !(await this.consumerAllowed(req, old, m, true)))
+        throw new ForbiddenException('Integration outside consumer scope');
       const permission = id
         ? 'legal.integrations.edit'
         : 'legal.integrations.create';
@@ -242,7 +319,8 @@ export class IntegrationRegistryService {
       } as ExternalSource;
       if (
         !catalog &&
-        (!this.allowed(req, permission, target) ||
+        (!this.platformOperatorFor(req.actor, application.id) ||
+          !this.allowed(req, permission, target) ||
           (old && !this.allowed(req, permission, old)))
       )
         throw new ForbiddenException('Integration outside operator scope');
@@ -280,7 +358,9 @@ export class IntegrationRegistryService {
             'Selecciona documentos publicados con HTML vigente.',
           );
       }
-      const before = old ? await this.project(old, m) : null;
+      const before = old
+        ? await this.project(old, m, catalog ? undefined : req)
+        : null;
       let saved: ExternalSource;
       try {
         [saved] = old
@@ -335,7 +415,7 @@ export class IntegrationRegistryService {
         product_code: settings.productCode,
         context_url: settings.contextUrl,
       });
-      const after = await this.project(saved, m);
+      const after = await this.project(saved, m, catalog ? undefined : req);
       await this.audit(
         m,
         req,
@@ -352,7 +432,11 @@ export class IntegrationRegistryService {
         'SELECT * FROM external_identity_sources WHERE id=$1 FOR UPDATE',
         [id],
       );
-      if (!row || !this.allowed(req, 'legal.integrations.disable', row))
+      if (
+        !row ||
+        !this.allowed(req, 'legal.integrations.disable', row) ||
+        !(await this.consumerAllowed(req, row, m, true))
+      )
         throw new ForbiddenException();
       await m.query(
         'UPDATE external_identity_sources SET enabled=false,updated_at=now() WHERE id=$1',
