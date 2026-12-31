@@ -1,5 +1,11 @@
 # api
 
+## 0.6.5
+
+### Patch Changes
+
+- 204adfe: Allow deployments to further restrict role-authorized integration and document-set administrators by identity, active organization and application.
+
 ## 0.6.4
 
 ### Patch Changes
