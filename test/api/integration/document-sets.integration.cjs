@@ -165,9 +165,10 @@ let app;
       "UPDATE systems SET configuration=configuration #- '{legalAcceptances,contextService}',services='[]'::jsonb WHERE id=$1",
       [system],
     );
+    const registryConfig = new ConfigService({ legalIntegrations: { production: false } });
     const registry = new IntegrationRegistryService(
       db,
-      new ConfigService({ legalIntegrations: { production: false } }),
+      registryConfig,
       {},
     );
     registry.contextUrl = (value) => new URL(value);
@@ -1025,6 +1026,56 @@ let app;
     liveActor = { ...actor, authorization: undefined };
     assert.equal((await http('GET', listPath)).status, 403);
     liveActor = actor;
+    const platformOrganization = randomUUID();
+    registryConfig.set('authorization.platformOperatorBindings', [{
+      identityIssuer: actor.identityIssuer,
+      subjectId: actor.subjectId,
+      organizationId: platformOrganization,
+      applicationIds: [application],
+    }]);
+    const selectedOperator = {
+      ...actor,
+      authorization: {
+        ...actor.authorization,
+        expiresAt: Math.floor(Date.now() / 1000) + 300,
+        organizationId: platformOrganization,
+      },
+    };
+    liveActor = selectedOperator;
+    assert.equal((await http('GET', listPath)).status, 200);
+    const selectiveUpdate = await http('PUT', contractSetPath, {
+      ...representativeContract,
+      expectedRevision: sharedEdit.body.revision,
+    });
+    assert.equal(selectiveUpdate.status, 200, JSON.stringify(selectiveUpdate));
+    for (const change of [
+      { authorization: { ...selectedOperator.authorization, assignments: [] } },
+      { authorization: { ...selectedOperator.authorization, organizationId: randomUUID() } },
+      { subjectId: randomUUID() },
+      { identityIssuer: 'https://another-identity.example' },
+      { actorType: 'service' },
+      { authorization: { ...selectedOperator.authorization, expiresAt: 1 } },
+    ]) {
+      liveActor = { ...selectedOperator, ...change };
+      assert.equal((await http('GET', listPath)).status, 403);
+      assert.equal((await http('PUT', contractSetPath, {
+        ...representativeContract,
+        expectedRevision: selectiveUpdate.body.revision,
+      })).status, 403);
+    }
+    liveActor = selectedOperator;
+    assert.equal((await http('GET', listPath.replace(application, randomUUID()))).status, 403);
+    await db.query('INSERT INTO external_identity_source_organizations VALUES($1,$2,true)', [source, randomUUID()]);
+    const foreignSourceSets = await http('GET', listPath);
+    assert.equal(foreignSourceSets.status, 200);
+    assert.deepEqual(foreignSourceSets.body, []);
+    assert.equal((await http('PUT', contractSetPath, {
+      ...representativeContract,
+      expectedRevision: selectiveUpdate.body.revision,
+    })).status, 403);
+    await db.query('DELETE FROM external_identity_source_organizations WHERE source_id=$1', [source]);
+    registryConfig.set('authorization.platformOperatorBindings', []);
+    assert.equal((await http('GET', listPath)).status, 403);
     const count = (
       await db.query('SELECT count(*)::int n FROM audit_events')
     )[0].n;

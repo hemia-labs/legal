@@ -185,3 +185,13 @@ La API debe devolver 200 en `/health/ready`; el control conserva las
 comprobaciones de migraciones, Redis y Event Bus. Para las pruebas del Jest
 instalado localmente se usa Node 24.9 o superior (require ESM en VM); no se
 modifican dependencias para esta corrección.
+
+### Restricción opcional de administradores
+
+Sin `LEGAL_PLATFORM_OPERATOR_BINDINGS` se aplican los permisos y alcances de Legal. Si se configura, las sesiones humanas que administran integraciones o conjuntos de documentos necesitan además una entrada que coincida con su emisor, sujeto, organización activa y aplicación. La lista se aplica a todas las aplicaciones. Una fuente restringida a otra organización queda fuera de alcance. Mover una integración exige acceso al origen y al destino. El servicio de catálogo de Console y las políticas de máquinas conservan sus controles propios.
+
+```json
+[{"identityIssuer":"https://identity.example","subjectId":"operator","organizationId":"3f1c2b9e-8d7a-4c6b-9a5e-1f2d3c4b5a69","applicationIds":["53e97cb8-8f1a-4c1f-9d7d-7c22330ecc85"]}]
+```
+
+El despliegue conserva el valor del servidor si se omite la variable. Usa `[]` para revocar todos los operadores y recrea la API. Para volver al control exclusivo por roles, elimina la clave del archivo de entorno y de la configuración del despliegue y recrea la API. El rollback de imagen no restaura el archivo.

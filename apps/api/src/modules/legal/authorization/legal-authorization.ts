@@ -1,3 +1,5 @@
+import type { PlatformOperatorBinding } from '../../../config/authorization.config';
+import type { LegalActor } from '../../../common/types/legal-request';
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { LEGAL_ROLES } from './legal-role-catalog';
 
@@ -17,6 +19,7 @@ export type LegalGrant = Pick<
   role_code?: string;
 };
 export type LegalAuthorization = {
+  organizationId?: string;
   assignments: LegalAssignment[];
   expiresAt: number;
 };
@@ -168,7 +171,11 @@ export function validateLegalContext(
     assignments.push(value as unknown as LegalAssignment);
   }
   if (targetCount > 1000) deny();
-  return { assignments, expiresAt: claims.exp };
+  return {
+    assignments,
+    expiresAt: claims.exp,
+    organizationId: expected.organizationId,
+  };
 }
 
 export function grantsFor(
@@ -209,4 +216,36 @@ export function permissionsForAuthorization(
         ),
     ),
   ];
+}
+
+/** Bind a verified human identity, active organization and application together. */
+export function isScopedPlatformOperator(
+  actor:
+    | Pick<
+        LegalActor,
+        'actorType' | 'identityIssuer' | 'subjectId' | 'authorization'
+      >
+    | undefined,
+  applicationId: string,
+  bindings: readonly PlatformOperatorBinding[],
+): boolean {
+  const selected = actor?.authorization?.organizationId;
+  if (
+    actor?.actorType !== 'user' ||
+    !selected ||
+    !uuid(selected) ||
+    !uuid(applicationId) ||
+    !Number.isFinite(actor.authorization?.expiresAt) ||
+    !((actor.authorization?.expiresAt ?? 0) > Date.now() / 1000)
+  )
+    return false;
+  return bindings.some(
+    (binding) =>
+      binding.identityIssuer === actor.identityIssuer &&
+      binding.subjectId === actor.subjectId &&
+      binding.organizationId.toLowerCase() === selected.toLowerCase() &&
+      binding.applicationIds.some(
+        (id) => id.toLowerCase() === applicationId.toLowerCase(),
+      ),
+  );
 }
