@@ -72,6 +72,15 @@ with tempfile.TemporaryDirectory(prefix='legal-docker-') as directory:
                   "}).catch(e=>{console.error(e.message);process.exit(1)})")
         return run('exec', '-T', 'api', 'node', '-e', script, capture=True, quiet_failure=quiet_failure)
 
+    def wait_ready():
+        for attempt in range(60):
+            try:
+                check_http('/health/ready', "r.status===200 && body.status==='ok'", web=True, quiet_failure=True)
+                return
+            except subprocess.CalledProcessError:
+                time.sleep(1)
+        raise RuntimeError('Legal did not become ready')
+
     try:
         run('up', '-d', '--no-build', 'api')
         for attempt in range(60):
@@ -87,7 +96,8 @@ with tempfile.TemporaryDirectory(prefix='legal-docker-') as directory:
         print('PASS: startup refuses readiness without applying migrations', flush=True)
         run('run', '--rm', '--no-deps', 'api', 'node', 'node_modules/typeorm/cli.js',
             'migration:run', '-d', 'dist/data-source.js', capture=True)
-        run('up', '-d', '--no-build', '--wait', '--wait-timeout', '120')
+        run('up', '-d', '--no-build')
+        wait_ready()
         check_http('/health/ready', "r.status===200 && body.status==='ok'", web=True)
         check_http('/v1/legal/session', 'r.status===401', web=True)
         check_http('/auth/error', "r.status===200 && text.includes('<html')", web=True)
@@ -95,7 +105,8 @@ with tempfile.TemporaryDirectory(prefix='legal-docker-') as directory:
         run('exec', '-T', 'web', 'node', '-e', "if(process.getuid()===0)process.exit(1)", capture=True)
         print('PASS: production PostgreSQL/Redis/RabbitMQ, explicit migrations, Next.js, API proxy and authorization', flush=True)
         run('restart', 'api')
-        run('up', '-d', '--no-build', '--wait', '--wait-timeout', '120')
+        run('up', '-d', '--no-build')
+        wait_ready()
         check_http('/health/ready', "r.status===200 && body.status==='ok'", web=True)
         run('stop', 'smoke-redis')
         check_http('/health/ready', "r.status===503 && body.reason==='dependency_unavailable'")

@@ -122,11 +122,13 @@ def perform(root, bundle, operation, acknowledge_schema=False, backup_confirmed=
             "finally{if(d.isInitialized)await d.destroy()}})().catch(e=>{console.error(e.message);process.exit(1)})")
 
     def start(directory):
-        compose(directory, 'up', '-d', '--no-build', '--wait', '--wait-timeout', '120')
+        compose(directory, 'up', '-d', '--no-build')
         compose(directory, 'exec', '-T', 'api', 'node', '-e',
-            "(async()=>{for(const p of ['/health/ready']){"
-            "const r=await fetch('http://web:3000'+p,{signal:AbortSignal.timeout(10000)});"
-            "if(!r.ok)throw Error('Legal probe failed: '+p+' '+r.status)}})()"
+            "(async()=>{const deadline=Date.now()+120000;for(;;){try{"
+            "const r=await fetch('http://web:3000/health/ready',{signal:AbortSignal.timeout(10000)});"
+            "if(!r.ok)throw Error('Legal probe failed: '+r.status);return"
+            "}catch(e){if(Date.now()>=deadline)throw e;"
+            "await new Promise(resolve=>setTimeout(resolve,1000))}}})()"
             ".catch(e=>{console.error(e.message);process.exit(1)})")
         for path in ['/health/ready']:
             request = urllib.request.Request(public_url + path, headers={
