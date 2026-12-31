@@ -1,4 +1,4 @@
-"""Transfer a verified release and invoke its controller over pinned-host SSH."""
+"""Transfer a verified release and invoke the main-branch controller over pinned-host SSH."""
 import os
 import json
 from pathlib import Path
@@ -16,7 +16,7 @@ if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', host) or not re.fullmatch(r'[a
     raise ValueError('Expected a hostname/IPv4 and dedicated Unix user')
 if not re.fullmatch(r'/[a-zA-Z0-9/_-]+', root) or '..' in Path(root).parts or not 1 <= port <= 65535:
     raise ValueError('Invalid deployment root/port')
-if operation not in ['deploy', 'rollback', 'migrate']:
+if operation not in ['deploy', 'rollback', 'migrate', 'diagnose']:
     raise ValueError('Invalid operation')
 ssh_options = ['-i', os.environ['DEPLOY_KEY_FILE'], '-o', 'IdentitiesOnly=yes',
                '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
@@ -25,31 +25,32 @@ ssh_options = ['-i', os.environ['DEPLOY_KEY_FILE'], '-o', 'IdentitiesOnly=yes',
                '-o', 'ServerAliveCountMax=4']
 target = user + '@' + host
 ssh = ['ssh', *ssh_options, '-p', str(port), target]
+if operation == 'diagnose':
+    # Use the trusted main checkout, not release artifacts; no remote files or app mutations.
+    probe = Path(__file__).with_name('legal-dependency-probe.cjs').read_text()
+    script = 'DEPENDENCY_PROBE = ' + repr(probe) + '\n' + Path(__file__).with_name('legal-diagnostics.py').read_text()
+    subprocess.run(ssh + ['python3 -'], input=script, text=True, check=True)
+    sys.exit(0)
+
 remote = subprocess.check_output(ssh + ['mktemp -d /tmp/legal-release.XXXXXXXX'], text=True).strip()
 if not re.fullmatch(r'/tmp/legal-release\.[a-zA-Z0-9]+', remote):
     raise ValueError('Unexpected temporary directory')
 try:
     files = [str(Path(bundle) / name) for name in ['release.json', 'compose.json', 'legal-deploy.py']]
     subprocess.run(['scp', *ssh_options, '-P', str(port), *files, target + ':' + remote + '/'], check=True)
-    args = ['python3', remote + '/legal-deploy.py', operation, '--root', root, '--bundle', remote]
+    args = ['python3', '-', operation, '--root', root, '--bundle', remote]
     if os.environ.get('ACKNOWLEDGE_SCHEMA') == 'true':
         args.append('--acknowledge-schema')
     if os.environ.get('BACKUP_CONFIRMATION') == 'I_HAVE_A_BACKUP':
         args.append('--backup-confirmed')
     # Apply non-secret authorization settings through the dedicated deploy user.
-    # An unset CI variable preserves the existing host configuration.
+    # Releases always apply explicit role authorization.
     settings = []
-    mode = os.environ.get('HEMIA_AUTHORIZATION_MODE', '')
+    mode = os.environ.get('HEMIA_AUTHORIZATION_MODE') or 'roles'
     if mode:
-        if mode not in ('roles', 'authenticated'):
+        if mode != 'roles':
             raise ValueError('Invalid HEMIA_AUTHORIZATION_MODE')
         settings.append(('HEMIA_AUTHORIZATION_MODE', mode, 'authmode'))
-    platform = os.environ.get('LEGAL_PLATFORM_ORGANIZATION_IDS', '')
-    if platform:
-        ids = [] if platform.strip() == '[]' else [value.strip().lower() for value in platform.split(',') if value.strip()]
-        if (not ids and platform.strip() != '[]') or len(set(ids)) != len(ids) or not all(re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', value) for value in ids):
-            raise ValueError('Invalid LEGAL_PLATFORM_ORGANIZATION_IDS')
-        settings.append(('LEGAL_PLATFORM_ORGANIZATION_IDS', ','.join(ids), 'platform-orgs'))
     bindings = os.environ.get('LEGAL_PLATFORM_OPERATOR_BINDINGS', '')
     if bindings:
         # production.env is consumed by Compose with format: raw. Compact JSON
@@ -62,21 +63,12 @@ from datetime import datetime,timezone
 from urllib.parse import urlsplit
 p=Path(sys.argv[1])/'shared/production.env'
 key,value,label=sys.argv[2:5]
-if key not in ('HEMIA_AUTHORIZATION_MODE','LEGAL_PLATFORM_ORGANIZATION_IDS','LEGAL_PLATFORM_OPERATOR_BINDINGS') or not re.fullmatch(r'[a-z-]+',label):
+if key not in ('HEMIA_AUTHORIZATION_MODE','LEGAL_PLATFORM_OPERATOR_BINDINGS') or not re.fullmatch(r'[a-z-]+',label):
     raise ValueError('Invalid setting')
 if not p.is_file() or p.stat().st_mode & 0o077:
     raise ValueError('Expected private production.env')
 old=p.read_text()
-def prior(name):
-    values=re.findall(r'^'+name+r'=([^\r\n]*)',old,re.M)
-    if len(values)>1: raise ValueError('Duplicate authorization setting')
-    return values[0] if values else ''
-def org_ids(raw):
-    ids=[v.strip().lower() for v in raw.split(',') if v.strip()]
-    if len(set(ids))!=len(ids) or not all(re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',v) for v in ids):
-        raise ValueError('Invalid platform organizations')
-    return ids
-def operator_bindings(raw,organizations):
+def operator_bindings(raw):
     items=json.loads(raw or '[]')
     if not isinstance(items,list) or len(items)>100: raise ValueError('Invalid operator bindings')
     seen=set()
@@ -100,19 +92,14 @@ def operator_bindings(raw,organizations):
         if len(set(normalized))!=len(normalized): raise ValueError('Duplicate operator applications')
         identity=(issuer,subject,org.lower())
         if identity in seen: raise ValueError('Duplicate operator binding')
-        if org.lower() in organizations: raise ValueError('Operator organization also has broad access')
         seen.add(identity)
         item['organizationId']=org.lower()
         item['applicationIds']=normalized
     return json.dumps(items,separators=(',', ':'),ensure_ascii=True)
 if key=='HEMIA_AUTHORIZATION_MODE':
-    if value not in ('roles','authenticated'): raise ValueError('Invalid authorization mode')
-elif key=='LEGAL_PLATFORM_ORGANIZATION_IDS':
-    ids=org_ids(value)
-    operator_bindings(prior('LEGAL_PLATFORM_OPERATOR_BINDINGS'),ids)
-    value=','.join(ids)
+    if value!='roles': raise ValueError('Only roles authorization is supported')
 else:
-    value=operator_bindings(value,org_ids(prior('LEGAL_PLATFORM_ORGANIZATION_IDS')))
+    value=operator_bindings(value)
 kept=re.sub(r'^'+key+r'=.*\n?', '', old, flags=re.M).rstrip()
 new=(kept+'\n' if kept else '')+key+'='+value+'\n'
 if old != new:
@@ -174,6 +161,8 @@ if new!=old:
 print('AMQP hostname configured; credentials and port preserved')
 """
         subprocess.run(ssh + [shlex.join(['python3', '-c', configure_amqp, root, amqp_host])], check=True)
-    subprocess.run(ssh + [shlex.join(args)], check=True)
+    # Use the current controller so stable rollback can read commit deployment manifests.
+    controller = Path(__file__).with_name('legal-deploy.py').read_bytes()
+    subprocess.run(ssh + [shlex.join(args)], input=controller, check=True)
 finally:
     subprocess.run(ssh + [shlex.join(['rm', '-rf', '--', remote])], check=False)

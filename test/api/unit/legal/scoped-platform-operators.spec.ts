@@ -36,9 +36,22 @@ function actor(patch: Partial<LegalActor> = {}): LegalActor {
     permissions: [],
     traceId: randomUUID(),
     authorization: {
-      assignments: [],
+      assignments: ['legal.integration_manager', 'legal.editor'].map(
+        (role_code) => ({
+          assignment_id: randomUUID(),
+          assignment_version: 1,
+          role_code,
+          resource_scope: {
+            type: 'applications',
+            ids: [applicationId, foreignApplicationId],
+          },
+          consumer_scope: { type: 'not_applicable', organization_ids: [] },
+          valid_from: 1,
+          expires_at: null,
+        }),
+      ),
       expiresAt: Math.floor(Date.now() / 1000) + 300,
-      authenticatedOrganizationId: organizationId,
+      organizationId,
     },
     ...patch,
   };
@@ -47,8 +60,7 @@ function actor(patch: Partial<LegalActor> = {}): LegalActor {
 function config(bindings: PlatformOperatorBinding[] = [binding]) {
   return new ConfigService({
     authorization: {
-      mode: 'authenticated',
-      platformOrganizationIds: [],
+      mode: 'roles',
       platformOperatorBindings: bindings,
     },
   });
@@ -122,29 +134,19 @@ describe('Selective platform operator configuration', () => {
     );
   });
 
-  it('rejects overlap with the organization-wide allowlist at startup', () => {
-    expect(() =>
-      platformOperatorBindings(JSON.stringify([binding]), [organizationId]),
-    ).toThrow();
-    const keys = [
-      'HEMIA_AUTHORIZATION_MODE',
-      'LEGAL_PLATFORM_ORGANIZATION_IDS',
-      'LEGAL_PLATFORM_OPERATOR_BINDINGS',
-    ];
-    const previous = keys.map((key) => process.env[key]);
+  it('keeps roles mandatory and distinguishes revocation from an unconfigured filter', () => {
+    const key = 'LEGAL_PLATFORM_OPERATOR_BINDINGS';
+    const previous = process.env[key];
     try {
-      process.env.HEMIA_AUTHORIZATION_MODE = 'authenticated';
-      process.env.LEGAL_PLATFORM_ORGANIZATION_IDS = '';
-      process.env.LEGAL_PLATFORM_OPERATOR_BINDINGS = JSON.stringify([binding]);
+      delete process.env[key];
+      expect(authorizationConfig().platformOperatorBindings).toBeUndefined();
+      process.env[key] = JSON.stringify([binding]);
       expect(authorizationConfig().platformOperatorBindings).toEqual([binding]);
-      process.env.LEGAL_PLATFORM_ORGANIZATION_IDS =
-        organizationId.toUpperCase();
-      expect(() => authorizationConfig()).toThrow();
+      process.env[key] = '[]';
+      expect(authorizationConfig().platformOperatorBindings).toEqual([]);
     } finally {
-      keys.forEach((key, index) => {
-        if (previous[index] === undefined) delete process.env[key];
-        else process.env[key] = previous[index];
-      });
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
     }
   });
 });
@@ -181,7 +183,7 @@ describe('Selective platform operator identity and application binding', () => {
         authorization: {
           assignments: [],
           expiresAt: Date.now() / 1000 + 60,
-          authenticatedOrganizationId: randomUUID(),
+          organizationId: randomUUID(),
         },
       },
     ],
@@ -191,7 +193,7 @@ describe('Selective platform operator identity and application binding', () => {
         authorization: {
           assignments: [],
           expiresAt: 1,
-          authenticatedOrganizationId: organizationId,
+          organizationId,
         },
       },
     ],
@@ -203,7 +205,7 @@ describe('Selective platform operator identity and application binding', () => {
             authorization: {
               assignments: [],
               expiresAt,
-              authenticatedOrganizationId: organizationId,
+              organizationId,
             },
           },
         ] as const,
@@ -425,6 +427,31 @@ describe('Selective grants at integration and document-set consumers', () => {
     return { service, query, transaction, builder, draft, revision };
   }
 
+  it('never substitutes a binding for a role or a resource grant', async () => {
+    const { registry } = registryFixture();
+    const { service, draft, transaction } = documentSetsFixture();
+    const unassigned = actor({
+      authorization: {
+        organizationId,
+        assignments: [],
+        expiresAt: Date.now() / 1000 + 60,
+      },
+    });
+    await expect(
+      registry.list({ actor: unassigned } as LegalRequest),
+    ).rejects.toThrow();
+    await expect(
+      service.save(applicationId, 'account_contracts', draft, unassigned),
+    ).rejects.toThrow();
+    expect(transaction).not.toHaveBeenCalled();
+    const other = actor();
+    for (const assignment of other.authorization!.assignments)
+      assignment.resource_scope.ids = [foreignApplicationId];
+    await expect(
+      registry.list({ actor: other } as LegalRequest),
+    ).resolves.toEqual([]);
+  });
+
   it('allows listing and saving a set for the selected user, with a traceable signer', async () => {
     const { service, query, draft, revision } = documentSetsFixture();
     const selectedActor = actor();
@@ -502,7 +529,7 @@ describe('Selective grants at integration and document-set consumers', () => {
         actor({
           authorization: {
             assignments: [],
-            authenticatedOrganizationId: organizationId,
+            organizationId,
             expiresAt: 1,
           },
         }),

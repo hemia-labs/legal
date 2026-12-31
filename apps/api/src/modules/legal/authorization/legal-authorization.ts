@@ -1,9 +1,6 @@
-import type {
-  AuthorizationMode,
-  PlatformOperatorBinding,
-} from '../../../config/authorization.config';
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import type { PlatformOperatorBinding } from '../../../config/authorization.config';
 import type { LegalActor } from '../../../common/types/legal-request';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { LEGAL_ROLES } from './legal-role-catalog';
 
 export type LegalAssignment = {
@@ -20,10 +17,9 @@ export type LegalGrant = Pick<
   'resource_scope' | 'consumer_scope'
 > & {
   role_code?: string;
-  managesCatalog?: boolean;
 };
 export type LegalAuthorization = {
-  authenticatedOrganizationId?: string;
+  organizationId?: string;
   assignments: LegalAssignment[];
   expiresAt: number;
 };
@@ -53,7 +49,6 @@ export function validateLegalContext(
     organizationId: string;
     membershipId: string;
   },
-  mode: AuthorizationMode = 'roles',
 ): LegalAuthorization {
   if (
     claims.contract_version !== 1 ||
@@ -101,20 +96,10 @@ export function validateLegalContext(
     claims.exp <= claims.iat ||
     claims.exp > claims.iat + 300 ||
     !Array.isArray(claims.assignments) ||
-    (mode === 'roles'
-      ? !claims.assignments.length
-      : claims.assignments.length !== 0) ||
+    !claims.assignments.length ||
     claims.assignments.length > 64
   )
     deny();
-  if (mode === 'authenticated') {
-    if (claims.catalog_version !== 2) deny();
-    return {
-      assignments: [],
-      expiresAt: claims.exp,
-      authenticatedOrganizationId: expected.organizationId,
-    };
-  }
   const assignments: LegalAssignment[] = [];
   const seen = new Set<string>();
   let targetCount = 0;
@@ -186,7 +171,11 @@ export function validateLegalContext(
     assignments.push(value as unknown as LegalAssignment);
   }
   if (targetCount > 1000) deny();
-  return { assignments, expiresAt: claims.exp };
+  return {
+    assignments,
+    expiresAt: claims.exp,
+    organizationId: expected.organizationId,
+  };
 }
 
 export function grantsFor(
@@ -195,23 +184,6 @@ export function grantsFor(
 ): LegalGrant[] {
   const now = Date.now() / 1000;
   if (!auth || auth.expiresAt <= now) deny();
-  if (auth.authenticatedOrganizationId) {
-    if (
-      !uuid(auth.authenticatedOrganizationId) ||
-      !allPermissions().includes(permission)
-    )
-      deny();
-    return [
-      {
-        resource_scope: { type: 'legal_global', ids: [] },
-        consumer_scope: {
-          type: 'organizations',
-          organization_ids: [auth.authenticatedOrganizationId],
-        },
-        managesCatalog: true,
-      },
-    ];
-  }
   const grants = auth.assignments.filter(
     (a) =>
       a.valid_from <= now &&
@@ -228,46 +200,22 @@ export function grantsFor(
 export function permissionsForAuthorization(
   auth: LegalAuthorization,
 ): string[] {
-  if (auth.authenticatedOrganizationId) {
-    if (
-      !uuid(auth.authenticatedOrganizationId) ||
-      auth.expiresAt <= Date.now() / 1000
-    )
-      deny();
-    return allPermissions();
-  }
+  const now = Date.now() / 1000;
+  if (auth.expiresAt <= now) deny();
   return [
     ...new Set(
-      auth.assignments.flatMap(
-        (a) =>
-          LEGAL_ROLES.find((r) => r.code === a.role_code)?.permissions ?? [],
-      ),
+      auth.assignments
+        .filter(
+          (a) =>
+            a.valid_from <= now &&
+            (a.expires_at === null || a.expires_at > now),
+        )
+        .flatMap(
+          (a) =>
+            LEGAL_ROLES.find((r) => r.code === a.role_code)?.permissions ?? [],
+        ),
     ),
   ];
-}
-
-function allPermissions(): string[] {
-  return [...new Set(LEGAL_ROLES.flatMap((role) => [...role.permissions]))];
-}
-
-/**
- * Authenticated-mode members of a configured platform organization operate
- * system-wide policies (integrations without organization restrictions and
- * application-wide document sets). Every other organization stays isolated.
- */
-export function isPlatformOperator(
-  auth: LegalAuthorization | undefined,
-  platformOrganizationIds: readonly string[],
-): boolean {
-  const selected = auth?.authenticatedOrganizationId;
-  return (
-    !!selected &&
-    uuid(selected) &&
-    (auth?.expiresAt ?? 0) > Date.now() / 1000 &&
-    platformOrganizationIds.some(
-      (id) => id.toLowerCase() === selected.toLowerCase(),
-    )
-  );
 }
 
 /** Bind a verified human identity, active organization and application together. */
@@ -281,7 +229,7 @@ export function isScopedPlatformOperator(
   applicationId: string,
   bindings: readonly PlatformOperatorBinding[],
 ): boolean {
-  const selected = actor?.authorization?.authenticatedOrganizationId;
+  const selected = actor?.authorization?.organizationId;
   if (
     actor?.actorType !== 'user' ||
     !selected ||
@@ -299,21 +247,5 @@ export function isScopedPlatformOperator(
       binding.applicationIds.some(
         (id) => id.toLowerCase() === applicationId.toLowerCase(),
       ),
-  );
-}
-
-// Authenticated-mode humans may not delegate broader consumer access to a machine.
-// Platform operators may additionally manage unrestricted (all-organization) policies,
-// never policies restricted to another organization.
-export function consumerOrganizationsAllowed(
-  auth: LegalAuthorization | undefined,
-  organizationIds: string[],
-  platformOperator = false,
-): boolean {
-  const selected = auth?.authenticatedOrganizationId;
-  if (!selected) return true;
-  if (!organizationIds.length) return platformOperator;
-  return organizationIds.every(
-    (id) => id.toLowerCase() === selected.toLowerCase(),
   );
 }

@@ -10,6 +10,9 @@ on:
       release_tag:
         type: string
         required: true
+      commit_bundle:
+        type: string
+        default: ''
       automatic:
         type: boolean
         default: false
@@ -22,13 +25,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'Deploy, roll back images, or explicitly run migrations (never seeds)'
+        description: 'Deploy, roll back, migrate (never seeds), or read container diagnostics'
         type: choice
-        options: [deploy, rollback, migrate]
+        options: [deploy, rollback, migrate, diagnose]
         default: deploy
       release_tag:
-        description: 'Published release: legal-vMAJOR.MINOR.PATCH'
-        required: true
+        description: 'Published legal-vMAJOR.MINOR.PATCH; leave empty for diagnose'
+        required: false
         type: string
       acknowledge_schema:
         description: 'Rollback only: I reviewed compatibility with the current database schema'
@@ -84,8 +87,7 @@ jobs:
       DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
       DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
       REGISTRY_HOST: ${{ vars.REGISTRY_HOST }}
-      HEMIA_AUTHORIZATION_MODE: ${{ vars.HEMIA_AUTHORIZATION_MODE }}
-      LEGAL_PLATFORM_ORGANIZATION_IDS: ${{ vars.LEGAL_PLATFORM_ORGANIZATION_IDS }}
+      HEMIA_AUTHORIZATION_MODE: roles
       LEGAL_PLATFORM_OPERATOR_BINDINGS: ${{ vars.LEGAL_PLATFORM_OPERATOR_BINDINGS }}
       AMQP_HOST: ${{ vars.AMQP_HOST }}
     steps:
@@ -97,28 +99,40 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Validate configuration and requested release
+      - name: Validate configuration
         env:
           ENABLE_DEPLOY: ${{ vars.ENABLE_LEGAL_DEPLOY }}
           TS_CLIENT_ID: ${{ vars.TS_CLIENT_ID }}
           TS_AUDIENCE: ${{ vars.TS_AUDIENCE }}
           PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          COMMIT_BUNDLE: ${{ inputs.commit_bundle }}
           OPERATION: ${{ inputs.operation }}
           BACKUP_CONFIRMATION: ${{ inputs.backup_confirmation }}
         run: |
           python3 - <<'PY'
           import os,re
           from pathlib import Path
-          assert os.environ['ENABLE_DEPLOY'] == 'true', 'Set ENABLE_LEGAL_DEPLOY=true after provisioning'
-          for key in ['REGISTRY_HOST','DEPLOY_HOST','DEPLOY_USER','DEPLOY_PATH','TS_CLIENT_ID','TS_AUDIENCE','PRIVATE_KEY','KNOWN_HOSTS']:
+          operation=os.environ['OPERATION']
+          assert operation in ['deploy','rollback','migrate','diagnose'], 'Invalid operation'
+          if operation != 'diagnose':
+              assert os.environ['ENABLE_DEPLOY'] == 'true', 'Set ENABLE_LEGAL_DEPLOY=true after provisioning'
+              assert os.environ.get('REGISTRY_HOST'), 'Missing configuration: REGISTRY_HOST'
+              if os.environ['COMMIT_BUNDLE']:
+                  assert os.environ['OPERATION'] == 'deploy'
+                  assert re.fullmatch(r'legal-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-g' + os.environ['GITHUB_SHA'], os.environ['RELEASE_TAG'])
+              else:
+                  assert re.fullmatch(r'legal-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', os.environ['RELEASE_TAG'])
+          for key in ['DEPLOY_HOST','DEPLOY_USER','DEPLOY_PATH','TS_CLIENT_ID','TS_AUDIENCE','PRIVATE_KEY','KNOWN_HOSTS']:
               assert os.environ.get(key), 'Missing configuration: ' + key
-          assert re.fullmatch(r'legal-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', os.environ['RELEASE_TAG'])
           if os.environ['OPERATION'] == 'migrate':
               assert os.environ['BACKUP_CONFIRMATION'] == 'I_HAVE_A_BACKUP', 'Verify backup before migrating'
           for name,value in [('DEPLOY_KEY_FILE','PRIVATE_KEY'),('DEPLOY_KNOWN_HOSTS_FILE','KNOWN_HOSTS')]:
               path=Path(os.environ[name]); path.write_text(os.environ[value]+'\n'); path.chmod(0o600)
           PY
+      - name: Validate and download requested release
+        if: inputs.operation != 'diagnose' && inputs.commit_bundle == ''
+        run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
             --jq 'if .draft or .prerelease or (.immutable != true) then error("Expected a published immutable stable release") else .tag_name end'
           gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/legal-release" \
@@ -133,13 +147,30 @@ jobs:
           commit=subprocess.check_output(['git','rev-parse',os.environ['RELEASE_TAG']+'^{commit}'],text=True).strip()
           assert commit == manifest['commit'], 'Tag and release commit differ'
           PY
+      - name: Download the commit deployment bundle
+        if: inputs.operation != 'diagnose' && inputs.commit_bundle != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.commit_bundle }}
+          path: ${{ runner.temp }}/legal-release
+      - name: Verify the bundle belongs to this main commit
+        if: inputs.operation != 'diagnose' && inputs.commit_bundle != ''
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/main
+          test "${RELEASE_TAG##*-g}" = "$GITHUB_SHA"
+          python3 scripts/legal-release.py validate "$RELEASE_TAG" "$RUNNER_TEMP/legal-release"
+          jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' "$RUNNER_TEMP/legal-release/release.json" >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA" ||
+            { echo 'Retry from the current main commit to avoid deploying an older build.' >&2; exit 1; }
       - name: Join Tailscale with GitHub OIDC
         uses: tailscale/github-action@99a8333667fff04fdd6cffb46dfd409f8329a7bf # v4
         with:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}
           audience: ${{ vars.TS_AUDIENCE }}
           tags: tag:hemia-ci
-      - name: Deploy the selected release through SSH
+      - name: Run the selected operation through SSH
         env:
           OPERATION: ${{ inputs.operation }}
           ACKNOWLEDGE_SCHEMA: ${{ inputs.acknowledge_schema }}

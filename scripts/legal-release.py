@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
-TAG = re.compile(r'legal-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
+TAG = re.compile(r'legal-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-g[a-f0-9]{40})?\Z')
 DEFAULT_REGISTRY = 'registry.tail41610c.ts.net'
 
 
@@ -32,6 +32,9 @@ def validate(directory, expected_tag=None, registry_host=None):
         for name, value in manifest['migrations'].items()
     ):
         raise ValueError('Invalid migration manifest')
+    expected_commit = manifest.get('commit', '')
+    if '-g' in manifest['tag'] and manifest['tag'].split('-g', 1)[1] != expected_commit:
+        raise ValueError('Deployment tag differs from its commit')
     if manifest.get('registry') != registry_host:
         raise ValueError('Release uses an unexpected registry')
     for service in ['api', 'web']:
@@ -73,6 +76,7 @@ def create(tag, output, images=None):
             raise ValueError('Selected image digest differs from local image')
         config['services'][service].pop('build', None)
         config['services'][service]['image'] = images[service]
+    config['services']['api'].setdefault('environment', {})['HEMIA_AUTHORIZATION_MODE'] = 'roles'
     config['services']['api']['env_file'] = [{'path': '${LEGAL_ENV_FILE:?Set the server environment file}', 'format': 'raw'}]
     config['services']['web']['ports'] = ['${LEGAL_BIND_ADDRESS:-127.0.0.1}:${LEGAL_HTTP_PORT:-8082}:3000']
     (output / 'compose.json').write_text(json.dumps(config, indent=2) + '\n')

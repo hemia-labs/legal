@@ -1,5 +1,19 @@
 # api
 
+## 0.6.4
+
+### Patch Changes
+
+- e8cd887: Allow an explicit development-only loopback Redis transport while retaining Vault credentials and database selection. Add an authenticated local Redis launcher and restore Legal readiness for local Sandbox checkout.
+- 618507d: Require explicit Legal role assignments for all human actions, reject the retired authenticated mode at startup, and preserve resource, consumer and service authorization boundaries.
+
+## 0.6.3
+
+### Patch Changes
+
+- e822861: Remove the platform organization UUID allowlist for authenticated document-set administration. Filter sets by their integration's organization scope and validate both existing and destination integrations on edits. Preserve consumer evidence and machine authorization isolation.
+- 31539c3: Allow eligible authenticated users to list and edit shared Legal integrations without a platform organization allowlist. Keep organization-restricted integrations, machine policies and consumer evidence isolated.
+
 ## 0.6.2
 
 ### Patch Changes

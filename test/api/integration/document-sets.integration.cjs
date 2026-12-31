@@ -127,6 +127,7 @@ let app;
       "INSERT INTO document_versions(id,document_id,version,content_hash) VALUES($1,$2,'1.0.0',$3)",
       [version, document, 'a'.repeat(64)],
     );
+    let publicationLookups = 0;
     const legal = {
       getAccountDocument: async (appId, id, versionId, locale) => {
         const [r] = await db.query(
@@ -142,6 +143,7 @@ let app;
         };
       },
       getPublicDocument: async (appId, key, locale, v) => {
+        publicationLookups++;
         const [r] = await db.query(
           'SELECT v.*,d.title,d.id docid FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.application_id=$1 AND d.key=$2 AND d.locale=$3 AND v.version=$4',
           [appId, key, locale, v],
@@ -163,25 +165,17 @@ let app;
       "UPDATE systems SET configuration=configuration #- '{legalAcceptances,contextService}',services='[]'::jsonb WHERE id=$1",
       [system],
     );
-    const platformOrganization = randomUUID();
-    const registryConfig = new ConfigService({
-      authorization: { platformOrganizationIds: [platformOrganization] },
-    });
+    const registryConfig = new ConfigService({ legalIntegrations: { production: false } });
     const registry = new IntegrationRegistryService(
       db,
       registryConfig,
       {},
     );
+    registry.contextUrl = (value) => new URL(value);
     const service = new DocumentSetsService(
       db,
       legal,
-      {
-        contextUrl: (value) => new URL(value),
-        production: false,
-        platformOperatorFor: (actor, applicationId) =>
-          registry.platformOperatorFor(actor, applicationId),
-        canManageSource: (...args) => registry.canManageSource(...args),
-      },
+      registry,
       { get: async () => 'synthetic-token' },
     );
     const actor = {
@@ -271,6 +265,16 @@ let app;
     response = await http('GET', publicPath);
     assert.equal(response.status, 200, JSON.stringify(response));
     const snapshot = response.body;
+    assert.equal(
+      publicationLookups,
+      1,
+      'Resolve each publication once per manifest',
+    );
+    assert.equal(snapshot.documents[0].documentVersionId, version);
+    assert.equal(
+      snapshot.documents[0].artifacts.html.url,
+      'https://storage.example/document.html',
+    );
     const repeated = await Promise.all(
       Array.from({ length: 5 }, () => http('GET', publicPath)),
     );
@@ -898,21 +902,12 @@ let app;
       (await http('POST', catalogPath, catalogQuery)).body.sets[0].documents,
       [],
     );
-    liveActor = {
-      ...actor,
-      authorization: {
-        ...actor.authorization,
-        authenticatedOrganizationId: randomUUID(),
-      },
-    };
-    assert.equal((await http('PUT', setPath, strong)).status, 403);
     const contractSetPath = setPath.replace(/registration$/, 'saas_contract');
     const listPath = setPath.replace(/\/registration$/, '');
     await db.query(
       'UPDATE document_versions SET effective_from=NULL WHERE id=$1',
       [privacyVersion],
     );
-    // Representante del consultorio: an internal SaaS contract signed per organization.
     const representativeContract = {
       ...config,
       name: 'Contrato de servicios SaaS',
@@ -929,19 +924,7 @@ let app;
         },
       ],
     };
-    assert.equal(
-      (await http('PUT', contractSetPath, representativeContract)).status,
-      403,
-    );
-    assert.equal((await http('GET', listPath)).status, 403);
-    liveActor = {
-      ...actor,
-      authorization: {
-        assignments: [],
-        expiresAt: Math.floor(Date.now() / 1000) + 300,
-        authenticatedOrganizationId: platformOrganization.toUpperCase(),
-      },
-    };
+    // Explicit editor grants authorize application catalog configuration.
     const linked = await http('PUT', contractSetPath, representativeContract);
     assert.equal(linked.status, 200, JSON.stringify(linked));
     const listed = await http('GET', listPath);
@@ -960,26 +943,90 @@ let app;
       ),
       JSON.stringify(contractCatalog.body),
     );
+    liveActor = actor;
+    assert.equal((await http('GET', listPath)).status, 200);
+    const sharedEdit = await http('PUT', contractSetPath, {
+      ...representativeContract,
+      expectedRevision: linked.body.revision,
+    });
+    assert.equal(sharedEdit.status, 200, JSON.stringify(sharedEdit));
+
+    // Organization-restricted sets use the exact same source scope as integrations.
+    const restrictedSource = randomUUID();
+    await db.query(
+      'INSERT INTO external_identity_sources(id,system_id,application_id,issuer_id,enabled) SELECT $1,system_id,application_id,issuer_id,enabled FROM external_identity_sources WHERE id=$2',
+      [restrictedSource, source],
+    );
+    await db.query(
+      'INSERT INTO external_identity_source_documents(source_id,document_id) SELECT $1,document_id FROM external_identity_source_documents WHERE source_id=$2',
+      [restrictedSource, source],
+    );
+    await db.query(
+      'INSERT INTO external_identity_source_organizations VALUES($1,$2,true)',
+      [restrictedSource, randomUUID()],
+    );
+    const restrictedPath = setPath.replace(/registration$/, 'private_policy');
+    const restrictedConfig = {
+      ...representativeContract,
+      sourceId: restrictedSource,
+    };
+    const privateSet = await http('PUT', restrictedPath, restrictedConfig);
+    assert.equal(privateSet.status, 200, JSON.stringify(privateSet));
+    const ownList = await http('GET', listPath);
+    assert.ok(ownList.body.some((set) => set.key === 'private_policy'));
+    const ownEdit = await http('PUT', restrictedPath, {
+      ...restrictedConfig,
+      expectedRevision: privateSet.body.revision,
+    });
+    assert.equal(ownEdit.status, 200, JSON.stringify(ownEdit));
+
+    // Consumer restrictions govern machine evidence; catalog access follows explicit application grants.
     liveActor = {
-      ...liveActor,
+      ...actor,
       authorization: {
-        ...liveActor.authorization,
-        authenticatedOrganizationId: randomUUID(),
+        ...actor.authorization,
+        assignments: actor.authorization.assignments.map((assignment) => ({
+          ...assignment,
+          role_code: 'legal.viewer',
+        })),
       },
     };
-    assert.equal((await http('GET', listPath)).status, 403);
+    assert.equal((await http('GET', listPath)).status, 200);
     assert.equal(
       (
-        await http('PUT', contractSetPath, {
-          ...representativeContract,
-          expectedRevision: linked.body.revision,
+        await http('PUT', restrictedPath, {
+          ...restrictedConfig,
+          expectedRevision: ownEdit.body.revision,
         })
       ).status,
       403,
     );
-    // A selective binding enables only this identity and application, without
-    // granting every member of the organization access to shared policies.
-    registryConfig.set('authorization.platformOrganizationIds', []);
+    liveActor = {
+      ...actor,
+      authorization: { ...actor.authorization, assignments: [] },
+    };
+    assert.equal((await http('GET', listPath)).status, 403);
+    // Role, application and session validation remain mandatory.
+    liveActor = {
+      ...actor,
+      authorization: {
+        ...actor.authorization,
+        assignments: actor.authorization.assignments.map((assignment) => ({
+          ...assignment,
+          resource_scope: { type: 'applications', ids: [randomUUID()] },
+        })),
+      },
+    };
+    assert.equal((await http('GET', listPath)).status, 403);
+    liveActor = {
+      ...actor,
+      authorization: { ...actor.authorization, expiresAt: 1 },
+    };
+    assert.equal((await http('GET', listPath)).status, 403);
+    liveActor = { ...actor, authorization: undefined };
+    assert.equal((await http('GET', listPath)).status, 403);
+    liveActor = actor;
+    const platformOrganization = randomUUID();
     registryConfig.set('authorization.platformOperatorBindings', [{
       identityIssuer: actor.identityIssuer,
       subjectId: actor.subjectId,
@@ -989,19 +1036,21 @@ let app;
     const selectedOperator = {
       ...actor,
       authorization: {
-        assignments: [],
+        ...actor.authorization,
         expiresAt: Math.floor(Date.now() / 1000) + 300,
-        authenticatedOrganizationId: platformOrganization,
+        organizationId: platformOrganization,
       },
     };
     liveActor = selectedOperator;
     assert.equal((await http('GET', listPath)).status, 200);
     const selectiveUpdate = await http('PUT', contractSetPath, {
       ...representativeContract,
-      expectedRevision: linked.body.revision,
+      expectedRevision: sharedEdit.body.revision,
     });
     assert.equal(selectiveUpdate.status, 200, JSON.stringify(selectiveUpdate));
     for (const change of [
+      { authorization: { ...selectedOperator.authorization, assignments: [] } },
+      { authorization: { ...selectedOperator.authorization, organizationId: randomUUID() } },
       { subjectId: randomUUID() },
       { identityIssuer: 'https://another-identity.example' },
       { actorType: 'service' },
@@ -1027,8 +1076,6 @@ let app;
     await db.query('DELETE FROM external_identity_source_organizations WHERE source_id=$1', [source]);
     registryConfig.set('authorization.platformOperatorBindings', []);
     assert.equal((await http('GET', listPath)).status, 403);
-    liveActor = actor;
-    assert.equal((await http('GET', listPath)).status, 200);
     const count = (
       await db.query('SELECT count(*)::int n FROM audit_events')
     )[0].n;

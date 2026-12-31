@@ -56,3 +56,13 @@ El catálogo de Sistemas y sus esquemas se administran desde Console; Legal cons
 ## CI, releases y producción
 
 Ver [DEPLOY.md](DEPLOY.md) para el pipeline, las imágenes, la configuración de GitHub/servidor y las operaciones explícitas de migración, deploy y rollback. Ejecutar `bun run ci` con Node 24, Bun 1.4.4 y Docker para validar el mismo flujo que Actions.
+
+
+### Read-only deployment diagnostics
+
+Run the manual **Legal deployment** workflow from `main` with operation `diagnose`; leave `release_tag` empty. It uses the existing protected `prod` environment, Tailscale identity, pinned SSH host and dedicated deploy user. It does not download a release, update environment/AMQP settings, run the deploy controller, recreate containers, migrate or seed. The versioned script runs over SSH stdin without remote temporary files.
+
+Diagnostics read only Docker containers labelled project `hemia-legal` and service `api`/`web`: image, state, healthcheck output and the last 80 log entries from 30 minutes (bounded output). Secrets, authorization/cookie values, private keys, JWTs and URL credentials are redacted before output. It never requests container environment variables or reads `production.env`. Treat the resulting logs as operational information and review them within the protected workflow.
+
+
+The API diagnostic also runs a fixed, 15-second Node probe inside an already-verified running API container. It loads only configuration, secrets and Redis modules, uses the runtime Vault Redis configuration for `PING`, and opens a separate PostgreSQL connection with `default_transaction_read_only=on` for `SELECT 1` and migrations-table existence. PostgreSQL also runs the exact unqualified migrations read used by readiness and its public-qualified equivalent, reporting only status/row counts and public-schema/search-path booleans. RabbitMQ only performs the normal authenticated connection handshake and a passive check of the existing `hemia.events` exchange. Its SDK health ping is skipped because it declares/deletes a temporary queue. It never imports `AppModule`/`DatabaseModule`, initializes TypeORM, starts jobs, publishes messages or runs the event-bus SDK `ping()` (which declares/deletes a temporary queue). Three environment flags are reported as booleans only; credentials remain internal and are removed from errors before output.

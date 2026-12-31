@@ -139,41 +139,59 @@ bun run --cwd apps/api build
 Todas las pruebas viven en [`test/`](../../test/README.md). Los módulos agrupan Redis, sesión, eventos y las responsabilidades de aceptación/registro de integraciones; los contratos HTTP se conservan.
 
 
-## Modo temporal de acciones de Legal
+## Autorización por roles y permisos
 
-`HEMIA_AUTHORIZATION_MODE=roles` es el valor predeterminado y conserva las asignaciones de roles explícitas.
+Legal admite únicamente `HEMIA_AUTHORIZATION_MODE=roles` (predeterminado). El antiguo valor `authenticated` impide el arranque: desplegar Legal y Access con roles, con las asignaciones explícitas revisadas antes de activar la nueva versión.
 
-Para habilitar temporalmente todas las acciones de usuarios humanos elegibles, configurar `HEMIA_AUTHORIZATION_MODE=authenticated` en el backend de Legal **y** en Access. Es válido en local y producción y requiere reiniciar/recrear los servicios. Esta configuración no contiene secretos.
+Cada acción humana exige un contexto firmado y vigente de Access, identidad/organización/membresía vinculadas, producto activo y asignaciones del catálogo Legal. Una sesión sin asignaciones no otorga permisos. Los contextos se vuelven a validar al leer la caché; las mutaciones resuelven autoridad vigente. La interfaz recibe sólo permisos de asignaciones efectivas, sin permisos sintéticos por login.
 
-El modo no evita el login SSO, las firmas y bindings del contexto, la expiración, la membresía activa, el producto habilitado, los controles de servicio a servicio ni las validaciones de datos. Access debe emitir el contrato Legal v1/catalog v2 con `assignments: []`; Legal no inventa ni persiste roles o asignaciones. Los catálogos legales compartidos quedan disponibles y la evidencia de aceptaciones y notificaciones permanece limitada a la organización seleccionada.
+Los roles `viewer`, `editor`, `publisher` y `catalog_manager` administran recursos según su alcance. `integration_manager` requiere emisores o aplicaciones explícitos. `auditor` y `notification_operator` requieren además alcance de consumidores: usar `organizations` para las organizaciones autorizadas y reservar `all_organizations` para operadores que realmente lo necesiten. La lectura global de catálogos no autoriza consultar evidencia global ni modificarla.
 
-Legal devuelve los permisos de su catálogo al frontend únicamente tras validar un contexto vigente. Las entradas de caché se separan por modo y los contextos se validan también después de una lectura de caché.
+Las integraciones y conjuntos de documentos siguen los permisos y alcances de recurso de sus administradores. Las restricciones de consumidores de una integración siguen aplicándose a máquinas/evidencia. El catálogo técnico conserva el servicio dedicado de Console y su actor atestiguado, autorizado previamente por Console. No se cambian roles, asignaciones, políticas de máquinas ni datos automáticamente; no requiere migración de esquema.
 
-Para revertir, restaurar `HEMIA_AUTHORIZATION_MODE=roles` en Legal y Access y reiniciar/recrear ambos. El modo estricto rechaza contextos sin asignaciones. No se necesitan migraciones, seeds ni cambios de roles en la base.
+## Redis local autenticado en desarrollo
 
-En modo `authenticated`, la administración humana de clientes de servicio e integraciones conserva la organización seleccionada: las políticas globales o de otras organizaciones no se muestran ni se pueden modificar. Las integraciones nuevas guardan su restricción de organización en la misma transacción. La autorización de máquinas conserva sus políticas existentes.
+Cuando Vault está habilitado, `cache/redis` sigue definiendo la contraseña y
+la base de datos. Si su host remoto no es alcanzable desde el equipo de
+desarrollo, se puede usar exclusivamente un transporte local explícito:
 
-Las integraciones creadas desde Console no tienen restricción de organización (atienden a todas las organizaciones consumidoras). Para administrarlas desde Legal en modo `authenticated`, configurar `LEGAL_PLATFORM_ORGANIZATION_IDS` con los IDs de Access de las organizaciones operadoras de la plataforma (separados por comas; también como variable `LEGAL_PLATFORM_ORGANIZATION_IDS` del entorno `prod` en GitHub, que el despliegue copia a `production.env`). Los miembros con esa organización activa pueden listar, abrir, editar y deshabilitar integraciones sin restricción y administrar los conjuntos de documentos de la aplicación. Editar no agrega restricciones de organización. Las integraciones restringidas a otra organización y todas las sesiones de organizaciones no listadas siguen excluidas. Sin la variable, el comportamiento anterior no cambia.
-
-### Administradores específicos por aplicación
-
-Cuando solo ciertas personas deben administrar esas integraciones, usar `LEGAL_PLATFORM_OPERATOR_BINDINGS` en lugar de conceder acceso a toda su organización. Es un array JSON de bindings explícitos; no se deduce autorización del correo ni de ser administrador en Console.
-
-```json
-[
-  {
-    "identityIssuer": "https://identity.example.test",
-    "subjectId": "admin-example",
-    "organizationId": "3f1c2b9e-8d7a-4c6b-9a5e-1f2d3c4b5a69",
-    "applicationIds": ["53e97cb8-8f1a-4c1f-9d7d-7c22330ecc85"]
-  }
-]
+```dotenv
+REDIS_LOCAL_TRANSPORT=true
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6381
 ```
 
-Los valores anteriores son ficticios. Obtener emisor/sujeto y organización activa del contexto autenticado y el ID real de la aplicación en Legal. Cada entrada autoriza exclusivamente a esa identidad humana, con esa organización activa y contexto vigente, para administrar integraciones compartidas y conjuntos de las aplicaciones indicadas. No cambia organizaciones consumidoras, permisos de máquinas, evidencia ni las otras facultades de catálogo que ya ofrece el modo temporal `authenticated`. El modo `roles` conserva sus asignaciones de Access.
+Guardar esos valores en `apps/api/.env.local`, con los secretos existentes de
+Vault y `SECRETS_ENABLED=true`. El indicador se rechaza fuera de development/test
+y si el host no es loopback. Con el indicador desactivado, el host y puerto de
+Vault mantienen su prioridad. No configurar ese indicador en producción.
 
-El backend rechaza JSON inválido, entradas duplicadas y una organización presente a la vez en bindings selectivos y en `LEGAL_PLATFORM_ORGANIZATION_IDS`. Antes de activar un binding, retirar cualquier concesión amplia de esa organización. Mantener `LEGAL_PLATFORM_OPERATOR_BINDINGS=[]` desactiva los bindings; no elimina concesiones amplias independientes.
+Con `redis-server` instalado en el equipo, ejecutar desde la raíz:
 
-El workflow admite la variable `prod` `LEGAL_PLATFORM_OPERATOR_BINDINGS` y conserva la configuración del host si la variable CI está vacía. Para revocar expresamente los bindings enviar `[]`. Para vaciar expresamente `LEGAL_PLATFORM_ORGANIZATION_IDS` desde CI también se admite `[]`; el archivo del servidor recibe un valor vacío. El escritor valida contra la otra política del host, conserva un respaldo privado de `production.env`, escribe JSON compacto de una línea y no imprime identidades. `production.env` se consume como `env_file` de formato `raw`.
+```bash
+bun run dev:redis
+bun run dev:api
+```
 
-Activar operadores es una concesión de acceso: revisar identidad y aplicaciones antes del despliegue. Para revertir el acceso, restaurar el valor anterior (o `[]`) y recrear la API; conservar integraciones, documentos y evidencias. Este mecanismo evita una migración global de modos para resolver una integración puntual; no sustituye la adopción de roles de Access cuando se retire el modo temporal.
+El primer comando inicia una instancia dedicada autenticada, o verifica la
+existente sin reiniciarla. Obtiene la contraseña de Vault en memoria, la pasa
+a Redis por stdin y exige PONG autenticado y denegación sin contraseña. No
+reconfigura otro servidor ni imprime credenciales. La instancia sólo escucha
+en loopback y conserva sus sesiones en `.local/redis`, un directorio privado
+ignorado por Git que contiene persistencia, PID y log. El comando debe
+ejecutarse de nuevo después de reiniciar el equipo.
+
+La API debe devolver 200 en `/health/ready`; el control conserva las
+comprobaciones de migraciones, Redis y Event Bus. Para las pruebas del Jest
+instalado localmente se usa Node 24.9 o superior (require ESM en VM); no se
+modifican dependencias para esta corrección.
+
+### Restricción opcional de administradores
+
+Sin `LEGAL_PLATFORM_OPERATOR_BINDINGS` se aplican los permisos y alcances de Legal. Si se configura, las sesiones humanas que administran integraciones o conjuntos de documentos necesitan además una entrada que coincida con su emisor, sujeto, organización activa y aplicación. La lista se aplica a todas las aplicaciones. Una fuente restringida a otra organización queda fuera de alcance. Mover una integración exige acceso al origen y al destino. El servicio de catálogo de Console y las políticas de máquinas conservan sus controles propios.
+
+```json
+[{"identityIssuer":"https://identity.example","subjectId":"operator","organizationId":"3f1c2b9e-8d7a-4c6b-9a5e-1f2d3c4b5a69","applicationIds":["53e97cb8-8f1a-4c1f-9d7d-7c22330ecc85"]}]
+```
+
+El despliegue conserva el valor del servidor si se omite la variable. Usa `[]` para revocar todos los operadores y recrea la API. Para volver al control exclusivo por roles, elimina la clave del archivo de entorno y de la configuración del despliegue y recrea la API. El rollback de imagen no restaura el archivo.

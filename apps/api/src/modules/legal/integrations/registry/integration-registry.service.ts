@@ -13,8 +13,6 @@ import type {
 import type { PlatformOperatorBinding } from '../../../../config/authorization.config';
 import {
   grantsFor,
-  consumerOrganizationsAllowed,
-  isPlatformOperator,
   isScopedPlatformOperator,
 } from '../../authorization/legal-authorization';
 import {
@@ -106,40 +104,39 @@ export class IntegrationRegistryService {
           g.resource_scope.ids.includes(row.application_id)),
     );
   }
-  /** Platform operators manage system-wide policies in authenticated mode. */
-  platformOperatorFor(actor: LegalActor | undefined, applicationId: string) {
-    return (
-      isPlatformOperator(
-        actor?.authorization,
-        this.config.get<string[]>('authorization.platformOrganizationIds', []),
-      ) ||
-      isScopedPlatformOperator(
-        actor,
-        applicationId,
-        this.config.get<PlatformOperatorBinding[]>(
-          'authorization.platformOperatorBindings',
-          [],
-        ),
-      )
+  private get bindings() {
+    return this.config.get<PlatformOperatorBinding[]>(
+      'authorization.platformOperatorBindings',
     );
   }
+
+  // This filter only narrows an existing grant. The dedicated Console catalog has separate authorization.
+  platformOperatorFor(actor: LegalActor, applicationId: string) {
+    const bindings = this.bindings;
+    return (
+      bindings === undefined ||
+      isScopedPlatformOperator(actor, applicationId, bindings)
+    );
+  }
+
   private async consumerAllowed(
     req: Pick<LegalRequest, 'actor'>,
     row: ExternalSource,
     manager: DataSource | EntityManager = this.db,
     lock = false,
   ) {
-    if (!req.actor?.authorization?.authenticatedOrganizationId) return true;
+    if (this.bindings === undefined) return true;
+    if (!this.platformOperatorFor(req.actor, row.application_id)) return false;
     const organizations = await manager.query<
       Array<{ organization_id: string }>
     >(
       `SELECT organization_id FROM external_identity_source_organizations WHERE source_id=$1${lock ? ' FOR SHARE' : ''}`,
       [row.id],
     );
-    return consumerOrganizationsAllowed(
-      req.actor.authorization,
-      organizations.map((organization) => organization.organization_id),
-      this.platformOperatorFor(req.actor, row.application_id),
+    return organizations.every(
+      (org) =>
+        org.organization_id.toLowerCase() ===
+        req.actor.authorization?.organizationId?.toLowerCase(),
     );
   }
 
@@ -150,7 +147,7 @@ export class IntegrationRegistryService {
     manager: DataSource | EntityManager = this.db,
     lock = false,
   ): Promise<boolean> {
-    if (!actor.authorization?.authenticatedOrganizationId) return true;
+    if (this.bindings === undefined) return true;
     const [source]: ExternalSource[] = await manager.query(
       `SELECT id,application_id FROM external_identity_sources WHERE id=$1 AND application_id=$2${lock ? ' FOR SHARE' : ''}`,
       [sourceId, applicationId],
@@ -189,13 +186,14 @@ export class IntegrationRegistryService {
       [row.id],
     );
     if (
-      !consumerOrganizationsAllowed(
-        req?.actor?.authorization,
-        organizations.map((organization) =>
-          String(organization.organizationId),
-        ),
-        this.platformOperatorFor(req?.actor, row.application_id),
-      )
+      req &&
+      this.bindings !== undefined &&
+      (!this.platformOperatorFor(req.actor, row.application_id) ||
+        organizations.some(
+          (org) =>
+            String(org.organizationId).toLowerCase() !==
+            req.actor.authorization?.organizationId?.toLowerCase(),
+        ))
     )
       throw new ForbiddenException('Integration outside consumer scope');
     const documents: { document_id: string }[] = await manager.query(
@@ -310,21 +308,8 @@ export class IntegrationRegistryService {
         : [];
       if (id && !old)
         throw new ForbiddenException('Integration outside operator scope');
-      if (old && !(await this.consumerAllowed(req, old, m, true)))
+      if (!catalog && old && !(await this.consumerAllowed(req, old, m, true)))
         throw new ForbiddenException('Integration outside consumer scope');
-      if (
-        old &&
-        old.application_id !== application.id &&
-        !(await this.consumerAllowed(
-          req,
-          { ...old, application_id: application.id },
-          m,
-          true,
-        ))
-      )
-        throw new ForbiddenException(
-          'Integration outside target application scope',
-        );
       const permission = id
         ? 'legal.integrations.edit'
         : 'legal.integrations.create';
@@ -334,7 +319,8 @@ export class IntegrationRegistryService {
       } as ExternalSource;
       if (
         !catalog &&
-        (!this.allowed(req, permission, target) ||
+        (!this.platformOperatorFor(req.actor, application.id) ||
+          !this.allowed(req, permission, target) ||
           (old && !this.allowed(req, permission, old)))
       )
         throw new ForbiddenException('Integration outside operator scope');
@@ -372,7 +358,9 @@ export class IntegrationRegistryService {
             'Selecciona documentos publicados con HTML vigente.',
           );
       }
-      const before = old ? await this.project(old, m, req) : null;
+      const before = old
+        ? await this.project(old, m, catalog ? undefined : req)
+        : null;
       let saved: ExternalSource;
       try {
         [saved] = old
@@ -394,17 +382,9 @@ export class IntegrationRegistryService {
       } catch (e) {
         if ((e as { code?: string }).code === '23505')
           throw new ConflictException(
-            'El sistema ya tiene una integración. Edítala desde la lista; si no aparece, la administra la organización de plataforma.',
+            'El sistema ya tiene una integración. Edítala desde la lista.',
           );
         throw e;
-      }
-      const selectedOrganizationId =
-        req.actor?.authorization?.authenticatedOrganizationId;
-      if (!old && selectedOrganizationId) {
-        await m.query(
-          'INSERT INTO external_identity_source_organizations(source_id,organization_id,enabled) VALUES($1,$2,true)',
-          [saved.id, selectedOrganizationId],
-        );
       }
       await m.query(
         'DELETE FROM external_identity_source_documents WHERE source_id=$1',
@@ -435,7 +415,7 @@ export class IntegrationRegistryService {
         product_code: settings.productCode,
         context_url: settings.contextUrl,
       });
-      const after = await this.project(saved, m, req);
+      const after = await this.project(saved, m, catalog ? undefined : req);
       await this.audit(
         m,
         req,
