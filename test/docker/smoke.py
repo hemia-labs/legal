@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix='legal-docker-') as directory:
         print('PASS: startup refuses readiness without applying migrations', flush=True)
         run('run', '--rm', '--no-deps', 'api', 'node', 'node_modules/typeorm/cli.js',
             'migration:run', '-d', 'dist/data-source.js', capture=True)
-        run('up', '-d', '--no-build', '--wait', '--wait-timeout', '120')
+        run('up', '-d', '--no-build')
         wait_ready()
         check_http('/health/ready', "r.status===200 && body.status==='ok'", web=True)
         check_http('/v1/legal/session', 'r.status===401', web=True)
@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='legal-docker-') as directory:
         run('exec', '-T', 'web', 'node', '-e', "if(process.getuid()===0)process.exit(1)", capture=True)
         print('PASS: production PostgreSQL/Redis/RabbitMQ, explicit migrations, Next.js, API proxy and authorization', flush=True)
         run('restart', 'api')
-        run('up', '-d', '--no-build', '--wait', '--wait-timeout', '120')
+        run('up', '-d', '--no-build')
         wait_ready()
         check_http('/health/ready', "r.status===200 && body.status==='ok'", web=True)
         run('stop', 'smoke-redis')
